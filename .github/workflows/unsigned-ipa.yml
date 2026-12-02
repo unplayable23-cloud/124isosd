@@ -15,10 +15,6 @@ on:
         type: boolean
         default: true
 
-concurrency:
-  group: unsigned-ipa
-  cancel-in-progress: true
-
 jobs:
   build:
     runs-on: macos-14
