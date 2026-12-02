@@ -84,7 +84,7 @@ jobs:
           zip -qry unsigned.ipa Payload
           ls -lh unsigned.ipa
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: unsigned-ipa
           path: unsigned.ipa
