@@ -2694,6 +2694,124 @@ enum LocalAPIResponse {
     }
 }
 
+// MARK: - LocalAPIEmbeddings
+//
+// Request parsing and response shaping for `POST /v1/embeddings`.
+//
+// Deliberately free of `Network` types: the parsing rules are the part worth
+// testing, and keeping them separate means they can be tested without standing
+// up a socket. `LocalAPIServer` owns the transport, this owns the contract.
+//
+// Vectors come from `OnDeviceEmbedder` (Apple's NaturalLanguage framework), so
+// the vector space is whatever iOS ships for the language -- there is no
+// downloadable embedding model behind this endpoint, and therefore no
+// `dimensions` parameter to honour.
+enum LocalAPIEmbeddings {
+
+    /// Reported when the caller omits `model`. Clients that pin a model name
+    /// (SillyTavern, LangChain) get their own string echoed back instead.
+    static let defaultModelID = "on-device-embedding"
+
+    /// Guards against one request pinning the embedder for minutes. OpenAI
+    /// allows 2048 inputs; this is lower because each input here is a
+    /// synchronous NaturalLanguage call on a phone.
+    static let maximumInputs = 256
+
+    enum ParseFailure: Equatable {
+        case missingInput
+        case emptyString
+        case tokenArrayUnsupported
+        case tooManyInputs(limit: Int)
+    }
+
+    /// OpenAI accepts a bare string or an array of strings. Arrays of token
+    /// IDs are also part of that spec, but nothing here can detokenize them,
+    /// so they are rejected rather than embedded as garbage.
+    static func parseInputs(_ raw: [String: Any]) -> Result<[String], ParseFailure> {
+        guard let value = raw["input"] else { return .failure(.missingInput) }
+
+        if let text = value as? String {
+            guard !isBlank(text) else { return .failure(.emptyString) }
+            return .success([text])
+        }
+
+        guard let array = value as? [Any], !array.isEmpty else {
+            return .failure(.missingInput)
+        }
+        guard array.count <= maximumInputs else {
+            return .failure(.tooManyInputs(limit: maximumInputs))
+        }
+
+        var texts: [String] = []
+        texts.reserveCapacity(array.count)
+        for element in array {
+            // Numbers bridge to String? as nil, so token arrays land here.
+            guard let text = element as? String else {
+                return .failure(.tokenArrayUnsupported)
+            }
+            guard !isBlank(text) else { return .failure(.emptyString) }
+            texts.append(text)
+        }
+        return .success(texts)
+    }
+
+    static func message(for failure: ParseFailure) -> String {
+        switch failure {
+        case .missingInput:
+            return "'input' must be a non-empty string or array of strings"
+        case .emptyString:
+            return "'input' must not contain empty strings"
+        case .tokenArrayUnsupported:
+            return "'input' must contain strings; arrays of token IDs are not supported"
+        case .tooManyInputs(let limit):
+            return "'input' accepts at most \(limit) items per request"
+        }
+    }
+
+    /// Echo the caller's own model string when it sent one, so clients that
+    /// compare the response against their configured model keep working.
+    static func resolvedModelID(_ raw: [String: Any]) -> String {
+        guard let requested = raw["model"] as? String, !isBlank(requested) else {
+            return defaultModelID
+        }
+        return requested
+    }
+
+    /// shortcut: a ~4-chars-per-token estimate, not a real count --
+    /// NaturalLanguage exposes no tokenizer matching the embedder. Upgrade if
+    /// a client ever budgets or bills against these numbers.
+    static func estimatedTokens(_ texts: [String]) -> Int {
+        texts.reduce(0) { $0 + max(1, $1.count / 4) }
+    }
+
+    static func payload(
+        vectors: [[Float]],
+        model: String,
+        promptTokens: Int
+    ) -> [String: Any] {
+        let data = vectors.enumerated().map { index, vector in
+            [
+                "object": "embedding",
+                "index": index,
+                "embedding": vector.map { Double($0) }
+            ] as [String: Any]
+        }
+        return [
+            "object": "list",
+            "model": model,
+            "data": data,
+            "usage": [
+                "prompt_tokens": promptTokens,
+                "total_tokens": promptTokens
+            ]
+        ]
+    }
+
+    private static func isBlank(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 actor LocalAPIServer {
     enum Event: Sendable {
         case ready
@@ -2977,6 +3095,8 @@ actor LocalAPIServer {
                 connectionMonitor: connectionMonitor,
                 dialect: .anthropic
             )
+        case ("POST", "/v1/embeddings"):
+            await createEmbeddings(request, connection: connection)
         case ("GET", "/api/tags"):
             await listOllamaModels(connection)
         case ("GET", "/api/ps"):
@@ -4529,6 +4649,66 @@ actor LocalAPIServer {
         await respond(connection, status: 200, contentType: "application/json", data: payload)
     }
 
+    /// Shared because `NLEmbedding` loads its model on first use; building one
+    /// per request would re-pay that cost on every call.
+    private static let embedder = OnDeviceEmbedder()
+
+    private func createEmbeddings(_ request: HTTPRequest, connection: NWConnection) async {
+        guard request.headers["content-type"]?.lowercased().hasPrefix("application/json") == true,
+              let body = request.body,
+              let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            await error(connection, status: 400, message: "JSON body required", dialect: .openAIChat)
+            return
+        }
+
+        let texts: [String]
+        switch LocalAPIEmbeddings.parseInputs(raw) {
+        case .success(let parsed):
+            texts = parsed
+        case .failure(let failure):
+            await error(
+                connection,
+                status: 400,
+                message: LocalAPIEmbeddings.message(for: failure),
+                dialect: .openAIChat,
+                parameter: "input"
+            )
+            return
+        }
+
+        let embedder = Self.embedder
+        guard embedder.isAvailable else {
+            await error(
+                connection,
+                status: 503,
+                message: "No on-device embedding model is available for this language",
+                dialect: .openAIChat
+            )
+            return
+        }
+
+        // Off the actor: embedding a batch is synchronous CPU work and would
+        // otherwise stall every other connection this server is handling.
+        let dimension = embedder.dimension
+        let vectors = await Task.detached(priority: .userInitiated) {
+            texts.map { text in
+                // A zero vector keeps data[i] aligned with input[i]; callers
+                // index by position, and a short array corrupts that mapping.
+                // `embed` returns nil only for input the parser already rejects.
+                embedder.embed(text) ?? [Float](repeating: 0, count: dimension)
+            }
+        }.value
+
+        let payload = LocalAPIResponse.json(
+            LocalAPIEmbeddings.payload(
+                vectors: vectors,
+                model: LocalAPIEmbeddings.resolvedModelID(raw),
+                promptTokens: LocalAPIEmbeddings.estimatedTokens(texts)
+            )
+        )
+        await respond(connection, status: 200, contentType: "application/json", data: payload)
+    }
+
     private func describeAPI(_ connection: NWConnection) async {
         let payload = LocalAPIResponse.json([
             "name": "On Device LAS",
@@ -4543,6 +4723,7 @@ actor LocalAPIServer {
                 "/v1/chat/completions",
                 "/v1/responses",
                 "/v1/messages",
+                "/v1/embeddings",
                 "/api/tags",
                 "/api/ps",
                 "/api/version",

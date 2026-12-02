@@ -1,0 +1,91 @@
+# Builds an UNSIGNED .ipa on a GitHub-hosted macOS runner, so the app can be
+# produced without owning a Mac. Sign it afterwards on your own machine with
+# Sideloadly or AltStore.
+#
+# Cost warning: macOS runner minutes bill at 10x against the free quota, so a
+# Free-plan private repo has roughly 200 effective minutes a month. Run this
+# deliberately -- hence workflow_dispatch only, no push trigger.
+name: Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Also run unit tests (adds a second, simulator build)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: unsigned-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
+
+      # Cached apart from DerivedData: dependency resolution is the slow,
+      # network-bound half, and it only changes when Package.resolved does.
+      - name: Cache SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ hashFiles('**/Package.resolved') }}
+          restore-keys: spm-
+
+      - name: Resolve dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project IOSLocalLLM.xcodeproj \
+            -scheme IOSLocalLLM
+
+      - name: Run tests
+        if: ${{ inputs.run_tests }}
+        run: |
+          xcodebuild test \
+            -project IOSLocalLLM.xcodeproj \
+            -scheme IOSLocalLLM \
+            -destination 'platform=iOS Simulator,name=iPhone 16' \
+            -derivedDataPath .build-sim \
+            CODE_SIGNING_ALLOWED=NO
+
+      # Unsigned on purpose. The project requests
+      # com.apple.developer.kernel.increased-memory-limit, which no free Apple
+      # ID can grant. Entitlements are applied at signing time, so building
+      # unsigned sidesteps that here and defers signing to Sideloadly.
+      - name: Build (unsigned, device)
+        run: |
+          xcodebuild build \
+            -project IOSLocalLLM.xcodeproj \
+            -scheme IOSLocalLLM \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath .build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package .ipa
+        run: |
+          set -euo pipefail
+          APP=$(find .build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)
+          test -n "$APP" || { echo "::error::no .app was produced"; exit 1; }
+          echo "Packaging $APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry unsigned.ipa Payload
+          ls -lh unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: unsigned.ipa
+          retention-days: 14

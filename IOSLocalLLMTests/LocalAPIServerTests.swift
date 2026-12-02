@@ -2085,3 +2085,87 @@ final class LocalAPIServerTests: XCTestCase {
         ]))
     }
 }
+
+// MARK: - POST /v1/embeddings
+//
+// An extension rather than a new file: the Xcode project lists its sources
+// explicitly, so a new file would also need a project.pbxproj entry.
+extension LocalAPIServerTests {
+
+    func testEmbeddingsParsesBareString() {
+        XCTAssertEqual(try? LocalAPIEmbeddings.parseInputs(["input": "hello"]).get(), ["hello"])
+    }
+
+    func testEmbeddingsParsesStringArrayPreservingOrder() {
+        let raw: [String: Any] = ["input": ["first", "second", "third"]]
+        XCTAssertEqual(try? LocalAPIEmbeddings.parseInputs(raw).get(), ["first", "second", "third"])
+    }
+
+    func testEmbeddingsRejectsMissingEmptyAndBlankInput() {
+        XCTAssertEqual(embeddingFailure(for: [:]), .missingInput)
+        XCTAssertEqual(embeddingFailure(for: ["input": [String]()]), .missingInput)
+        XCTAssertEqual(embeddingFailure(for: ["input": 42]), .missingInput)
+        XCTAssertEqual(embeddingFailure(for: ["input": "   \n "]), .emptyString)
+        XCTAssertEqual(embeddingFailure(for: ["input": ["ok", "  "]]), .emptyString)
+    }
+
+    func testEmbeddingsRejectsTokenIDArrays() {
+        XCTAssertEqual(embeddingFailure(for: ["input": [[1, 2, 3]]]), .tokenArrayUnsupported)
+        XCTAssertEqual(embeddingFailure(for: ["input": [15339, 1917]]), .tokenArrayUnsupported)
+    }
+
+    func testEmbeddingsRejectsOversizedBatchAtTheBoundary() {
+        let limit = LocalAPIEmbeddings.maximumInputs
+        let atLimit = Array(repeating: "x", count: limit)
+        XCTAssertEqual(try? LocalAPIEmbeddings.parseInputs(["input": atLimit]).get(), atLimit)
+
+        let overLimit = Array(repeating: "x", count: limit + 1)
+        XCTAssertEqual(embeddingFailure(for: ["input": overLimit]), .tooManyInputs(limit: limit))
+    }
+
+    func testEmbeddingsEchoesRequestedModelAndFallsBackWhenAbsentOrBlank() {
+        XCTAssertEqual(
+            LocalAPIEmbeddings.resolvedModelID(["model": "text-embedding-3-small"]),
+            "text-embedding-3-small"
+        )
+        XCTAssertEqual(LocalAPIEmbeddings.resolvedModelID([:]), LocalAPIEmbeddings.defaultModelID)
+        XCTAssertEqual(
+            LocalAPIEmbeddings.resolvedModelID(["model": "  "]),
+            LocalAPIEmbeddings.defaultModelID
+        )
+    }
+
+    func testEmbeddingsPayloadMatchesOpenAIListShape() throws {
+        let payload = LocalAPIEmbeddings.payload(
+            vectors: [[0.5, -0.5], [0.25, 0.75]],
+            model: "m",
+            promptTokens: 7
+        )
+
+        XCTAssertEqual(payload["object"] as? String, "list")
+        XCTAssertEqual(payload["model"] as? String, "m")
+
+        let data = try XCTUnwrap(payload["data"] as? [[String: Any]])
+        XCTAssertEqual(data.count, 2)
+        XCTAssertEqual(data.map { $0["index"] as? Int }, [0, 1])
+        XCTAssertEqual(data.first?["object"] as? String, "embedding")
+        XCTAssertEqual(data.first?["embedding"] as? [Double], [0.5, -0.5])
+
+        let usage = try XCTUnwrap(payload["usage"] as? [String: Any])
+        XCTAssertEqual(usage["prompt_tokens"] as? Int, 7)
+        XCTAssertEqual(usage["total_tokens"] as? Int, 7)
+    }
+
+    /// The payload has to survive JSONSerialization -- a stray Float or enum
+    /// would throw at response time, inside the socket handler.
+    func testEmbeddingsPayloadIsJSONSerializable() {
+        let payload = LocalAPIEmbeddings.payload(vectors: [[1, 2, 3]], model: "m", promptTokens: 1)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(payload))
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: payload))
+    }
+
+    private func embeddingFailure(for raw: [String: Any]) -> LocalAPIEmbeddings.ParseFailure? {
+        guard case .failure(let failure) = LocalAPIEmbeddings.parseInputs(raw) else { return nil }
+        return failure
+    }
+}
