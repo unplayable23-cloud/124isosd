@@ -5,7 +5,7 @@
 # Cost warning: macOS runner minutes bill at 10x against the free quota, so a
 # Free-plan private repo has roughly 200 effective minutes a month. Run this
 # deliberately -- hence workflow_dispatch only, no push trigger.
-name: Unsigned IPA
+name: Build IPA
 
 on:
   workflow_dispatch:
