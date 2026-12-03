@@ -2717,7 +2717,7 @@ enum LocalAPIEmbeddings {
     /// synchronous NaturalLanguage call on a phone.
     static let maximumInputs = 256
 
-    enum ParseFailure: Equatable {
+    enum ParseFailure: Error, Equatable {
         case missingInput
         case emptyString
         case tokenArrayUnsupported
