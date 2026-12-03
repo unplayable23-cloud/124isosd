@@ -872,11 +872,12 @@ public struct FastVLMConfiguration: Decodable, Sendable {
             // differently. Try each variant in turn; default to 3072 (the
             // FastViT-HD output dim used by the 0.5B/1.5B/7B family) so a
             // missing field doesn't kill the whole load.
-            self.hiddenSize =
-                (try? c.decodeIfPresent(Int.self, forKey: .mmHiddenSize)).flatMap { $0 }
-                ?? (try? c.decodeIfPresent(Int.self, forKey: .visionHiddenSize)).flatMap { $0 }
-                ?? (try? c.decodeIfPresent(Int.self, forKey: .mmProjectorDim)).flatMap { $0 }
-                ?? 3072
+            // Split into annotated locals: as one ?? chain of flatMapped
+            // double-optionals, the type checker times out.
+            let mm: Int? = (try? c.decodeIfPresent(Int.self, forKey: .mmHiddenSize)) ?? nil
+            let vision: Int? = (try? c.decodeIfPresent(Int.self, forKey: .visionHiddenSize)) ?? nil
+            let projector: Int? = (try? c.decodeIfPresent(Int.self, forKey: .mmProjectorDim)) ?? nil
+            self.hiddenSize = mm ?? vision ?? projector ?? 3072
         }
     }
 

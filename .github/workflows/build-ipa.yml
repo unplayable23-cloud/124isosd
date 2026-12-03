@@ -51,8 +51,26 @@ jobs:
       - name: Install pods
         run: pod install --repo-update
 
+      # The XCFrameworks only change when the pinned submodules or the build
+      # scripts do, so key the cache on exactly that. Without this every run
+      # recompiles llama.cpp and whisper.cpp from scratch.
+      - name: Record native revisions
+        run: git submodule status ThirdParty/llama.cpp ThirdParty/whisper.cpp | tee .native-revs
+
+      - name: Cache native XCFrameworks
+        id: nativecache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ThirdParty/llama.cpp/build-apple
+            ThirdParty/whisper.cpp/build-apple
+          key: native-${{ hashFiles('.native-revs', 'scripts/build_native_frameworks.sh', 'scripts/native/**', 'Patches/**') }}
+
       # The slow one: compiles both native libraries for device and simulator.
+      # Skipped on a cache hit -- the script aborts if the frameworks already
+      # exist, so it must not run when the cache restored them.
       - name: Build native XCFrameworks
+        if: steps.nativecache.outputs.cache-hit != 'true'
         run: ./scripts/build_native_frameworks.sh
 
       # OnDeviceLAS is the real target: the Podfile points at it and the tests
