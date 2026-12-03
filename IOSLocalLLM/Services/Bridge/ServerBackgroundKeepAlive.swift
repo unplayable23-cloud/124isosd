@@ -14,6 +14,10 @@ import UIKit
 // `audio` is the only mode that fits an always-on listener, so the app plays
 // silence for as long as the server runs.
 //
+// Starting the server therefore pauses other audio on the device. That is not
+// a style choice: a `.mixWithOthers` session was tried first and iOS suspended
+// the app regardless, closing the listener within seconds of backgrounding.
+//
 // Under LiveContainer the guest's Info.plist is NOT merged into the host's, so
 // the `UIBackgroundModes` entry added for this is inert there — what makes it
 // work is that LiveContainer's own bundle already declares `audio`. The entry
@@ -39,20 +43,23 @@ final class ServerBackgroundKeepAlive {
     private func start() {
         guard player == nil else { return }
         do {
-            // shortcut: `.mixWithOthers` keeps the user's music playing, but it
-            // makes this app's audio non-primary, which iOS honours less
-            // reliably as a reason to stay alive. If the server still dies when
-            // minimized, drop the option -- at the cost of pausing their music.
-            try AVAudioSession.sharedInstance().setCategory(
-                .playback,
-                mode: .default,
-                options: [.mixWithOthers]
-            )
+            // No `.mixWithOthers`: it was tried first, to leave the user's
+            // music playing, and iOS suspended the app anyway -- the server's
+            // port was closed within seconds of backgrounding while the device
+            // itself stayed reachable. Non-primary audio is not a strong enough
+            // reason for iOS to keep a process alive, so this session has to
+            // claim audio outright. The cost is that starting the server pauses
+            // whatever else is playing.
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true, options: [])
 
             let newPlayer = try AVAudioPlayer(data: Self.silentWAV())
             newPlayer.numberOfLoops = -1
-            newPlayer.volume = 0
+            // Full volume on purpose. The samples are silence, so nothing is
+            // audible either way, and `volume = 0` risks iOS treating the
+            // player as not really producing output -- which would defeat the
+            // whole point of holding the session.
+            newPlayer.volume = 1.0
             newPlayer.play()
             player = newPlayer
             RuntimeLogCenter.emit(
