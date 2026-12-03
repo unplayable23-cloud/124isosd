@@ -1,10 +1,11 @@
 # Builds an UNSIGNED .ipa on a GitHub-hosted macOS runner, so the app can be
-# produced without owning a Mac. Sign it afterwards on your own machine with
-# Sideloadly or AltStore.
+# produced without owning a Mac. Sign it afterwards with Sideloadly or AltStore.
 #
-# Cost warning: macOS runner minutes bill at 10x against the free quota, so a
-# Free-plan private repo has roughly 200 effective minutes a month. Run this
-# deliberately -- hence workflow_dispatch only, no push trigger.
+# The project needs a real bootstrap before xcodebuild will look at it:
+# llama.cpp and whisper.cpp are submodules that must be compiled into
+# XCFrameworks, and CocoaPods generates the .xcconfig files the project
+# references. Skipping any of it fails during project parsing, long before
+# any Swift is compiled.
 name: Build IPA
 
 on:
@@ -18,10 +19,15 @@ on:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 180
 
     steps:
+      # Submodules are not optional here: ThirdParty/llama.cpp and
+      # ThirdParty/whisper.cpp are empty without them, and the native build
+      # script compiles from their pinned revisions.
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Select newest Xcode
         run: |
@@ -31,10 +37,8 @@ jobs:
           sudo xcode-select -switch "$latest"
 
       - name: Show toolchain
-        run: xcodebuild -version && swift --version
+        run: xcodebuild -version && swift --version && pod --version
 
-      # Cached apart from DerivedData: dependency resolution is the slow,
-      # network-bound half, and it only changes when Package.resolved does.
       - name: Cache SwiftPM
         uses: actions/cache@v4
         with:
@@ -42,31 +46,37 @@ jobs:
           key: spm-${{ hashFiles('**/Package.resolved') }}
           restore-keys: spm-
 
-      - name: Resolve dependencies
-        run: |
-          xcodebuild -resolvePackageDependencies \
-            -project IOSLocalLLM.xcodeproj \
-            -scheme IOSLocalLLM
+      # Generates Pods/ and the Pods-*.xcconfig files the project references.
+      # Without this the project will not even open.
+      - name: Install pods
+        run: pod install --repo-update
 
+      # The slow one: compiles both native libraries for device and simulator.
+      - name: Build native XCFrameworks
+        run: ./scripts/build_native_frameworks.sh
+
+      # OnDeviceLAS is the real target: the Podfile points at it and the tests
+      # `@testable import OnDeviceLAS`. IOSLocalLLM.xcodeproj is a second,
+      # unbootstrapped project in the same tree -- do not build that one.
       - name: Run tests
         if: ${{ inputs.run_tests }}
         run: |
           xcodebuild test \
-            -project IOSLocalLLM.xcodeproj \
-            -scheme IOSLocalLLM \
+            -workspace OnDeviceLAS.xcworkspace \
+            -scheme OnDeviceLAS \
             -destination 'platform=iOS Simulator,name=iPhone 16' \
             -derivedDataPath .build-sim \
             CODE_SIGNING_ALLOWED=NO
 
       # Unsigned on purpose. The project requests
       # com.apple.developer.kernel.increased-memory-limit, which no free Apple
-      # ID can grant. Entitlements are applied at signing time, so building
-      # unsigned sidesteps that here and defers signing to Sideloadly.
+      # ID can grant. Entitlements apply at signing time, so building unsigned
+      # sidesteps that here and defers signing to Sideloadly.
       - name: Build (unsigned, device)
         run: |
           xcodebuild build \
-            -project IOSLocalLLM.xcodeproj \
-            -scheme IOSLocalLLM \
+            -workspace OnDeviceLAS.xcworkspace \
+            -scheme OnDeviceLAS \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath .build \
