@@ -218,6 +218,19 @@ targets:
         product: MLXLMCommon
       - package: mlx-swift-lm
         product: MLXVLM
+      # Serves POST /v1/embeddings from a real embedding model
+      # (Services/RAG/MLXTextEmbedder.swift) instead of Apple's NLEmbedding.
+      # Already present in the pinned 3.31.4; only the link was missing.
+      #
+      # 3.31.4's EmbedderTypeRegistry knows bert/roberta/xlm-roberta/distilbert/
+      # nomic_bert/qwen3/lfm2/gemma3, which covers Qwen3-Embedding. It does NOT
+      # know `embedding_gemma2`; that arrived in mlx-swift-lm 3.33.0, which
+      # requires mlx-swift 0.33.x. The PrismML mlx-swift fork pinned above tops
+      # out at `sync/upstream-0.32.3`, so EmbeddingGemma 2 cannot be reached
+      # without either a 0.33 rebase of that fork or dropping it for upstream
+      # mlx-swift — which would break the four `Bonsai-*-mlx-1bit` presets.
+      - package: mlx-swift-lm
+        product: MLXEmbedders
       # Tokenizer/Hub bridge (import MLXLMTransformers) — externalized out of
       # mlx-swift-lm 3.x into the swift-transformers-mlx fork.
       - package: swift-transformers-mlx
@@ -301,6 +314,11 @@ targets:
       - path: IOSLocalLLM/Services/CoreAIConversationPlanner.swift
       - path: IOSLocalLLM/Services/CoreAILanguageModelService.swift
       - path: IOSLocalLLM/Services/CoreAIVisionService.swift
+      # NLEmbedding fallback for POST /v1/embeddings. NaturalLanguage only —
+      # no MLX — so it is safe in this target. LocalAPIServer.swift references
+      # it unconditionally; the MLX path beside it is behind
+      # `#if !CORE_AI_SERVER_APP`.
+      - path: IOSLocalLLM/Services/RAG/OnDeviceEmbedder.swift
       - path: IOSLocalLLM/Services/RuntimeLogCenter.swift
       - path: IOSLocalLLM/Services/Web/KeychainStore.swift
       - path: IOSLocalLLM/Services/HFTokenStore.swift

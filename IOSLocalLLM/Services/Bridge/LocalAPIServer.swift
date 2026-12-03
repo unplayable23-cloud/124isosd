@@ -4676,6 +4676,30 @@ actor LocalAPIServer {
             return
         }
 
+        // Prefer the real embedding model the user selected. The Core AI build
+        // compiles this file without the MLX stack, so it goes straight to
+        // NLEmbedding.
+        #if !CORE_AI_SERVER_APP
+        let activeModel = await MainActor.run { CodingAssistantService.shared.activeModel }
+        if let directory = CodingAssistantService.preStagedDirectory(for: activeModel),
+           let vectors = await MLXTextEmbedder.shared.embed(texts, directory: directory) {
+            let requested = LocalAPIEmbeddings.resolvedModelID(raw)
+            let payload = LocalAPIResponse.json(
+                LocalAPIEmbeddings.payload(
+                    vectors: vectors,
+                    // Echo the model that actually produced the vectors when the
+                    // caller named none — the dimension depends on it.
+                    model: requested == LocalAPIEmbeddings.defaultModelID
+                        ? activeModel.repoID
+                        : requested,
+                    promptTokens: LocalAPIEmbeddings.estimatedTokens(texts)
+                )
+            )
+            await respond(connection, status: 200, contentType: "application/json", data: payload)
+            return
+        }
+        #endif
+
         let embedder = Self.embedder
         guard embedder.isAvailable else {
             await error(

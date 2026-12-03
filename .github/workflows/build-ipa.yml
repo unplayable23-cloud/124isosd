@@ -46,8 +46,21 @@ jobs:
           key: spm-${{ hashFiles('**/Package.resolved') }}
           restore-keys: spm-
 
-      # Generates Pods/ and the Pods-*.xcconfig files the project references.
-      # Without this the project will not even open.
+      # project.yml is the source of truth for targets, sources and SPM
+      # products; OnDeviceLAS.xcodeproj is generated from it and committed.
+      # Regenerate so changes that exist only in project.yml -- a new source
+      # file under IOSLocalLLM/ (the target globs the whole directory), or a
+      # newly linked package product such as MLXEmbedders -- are actually in
+      # the project this job builds. Matches what codeql.yml already does.
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate
+
+      # Generates Pods/ and the Pods-*.xcconfig files the project references,
+      # and the .xcworkspace itself. Must run after xcodegen, which rewrites
+      # the .xcodeproj the workspace points at.
       - name: Install pods
         run: pod install --repo-update
 
