@@ -4680,9 +4680,20 @@ actor LocalAPIServer {
         // compiles this file without the MLX stack, so it goes straight to
         // NLEmbedding.
         #if !CORE_AI_SERVER_APP
-        let activeModel = await MainActor.run { CodingAssistantService.shared.activeModel }
+        let (activeModel, isForeground) = await MainActor.run {
+            (
+                CodingAssistantService.shared.activeModel,
+                UIApplication.shared.applicationState == .active
+            )
+        }
         if let directory = CodingAssistantService.preStagedDirectory(for: activeModel),
-           let vectors = await MLXTextEmbedder.shared.embed(texts, directory: directory) {
+           let vectors = await MLXTextEmbedder.shared.embed(
+               texts,
+               directory: directory,
+               // Minimized: the GPU is not ours to use, so run on CPU rather
+               // than risk the command-buffer crash or refuse the request.
+               useGPU: isForeground
+           ) {
             let requested = LocalAPIEmbeddings.resolvedModelID(raw)
             let payload = LocalAPIResponse.json(
                 LocalAPIEmbeddings.payload(
@@ -5830,6 +5841,9 @@ final class LocalAPIManager: ObservableObject {
     private func updateIdleTimer(running: Bool) {
         UIApplication.shared.isIdleTimerDisabled =
             running && AppSettings.shared.localAPIKeepScreenAwake
+        // Keeping the screen awake is not enough: iOS suspends the process a
+        // few seconds after the app is minimized, which drops the listener.
+        ServerBackgroundKeepAlive.shared.setRunning(running)
     }
 
     private func scheduleRecovery() {

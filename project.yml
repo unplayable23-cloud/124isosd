@@ -165,6 +165,14 @@ targets:
         # automatically so review submission doesn't stall on it.
         ITSAppUsesNonExemptEncryption: false
         NSLocalNetworkUsageDescription: "On Device: LAS exposes your selected on-device language model to trusted computers on your local network."
+        # Lets the local API server keep listening after the app is minimized.
+        # There is no background mode for a network listener, so the app plays
+        # silence while the server runs — see ServerBackgroundKeepAlive. Under
+        # LiveContainer this key is inert (the guest plist is not merged into
+        # the host's) and LiveContainer's own `audio` mode is what applies;
+        # the key matters for a direct Sideloadly install.
+        UIBackgroundModes:
+          - audio
         UIRequiresFullScreen: true
         UIStatusBarStyle: UIStatusBarStyleDarkContent
         UIViewControllerBasedStatusBarAppearance: false
@@ -310,6 +318,9 @@ targets:
       - path: IOSLocalLLM/Services/Bridge/LocalAPIHistorySelector.swift
       - path: IOSLocalLLM/Services/Bridge/AiderConfigurationExporter.swift
       - path: IOSLocalLLM/Services/Bridge/RemoteInferenceGate.swift
+      # Referenced unconditionally by LocalAPIServer.updateIdleTimer.
+      # AVFoundation and UIKit only — no MLX — so it is safe in this target.
+      - path: IOSLocalLLM/Services/Bridge/ServerBackgroundKeepAlive.swift
       - path: IOSLocalLLM/Services/CoreAIModelStore.swift
       - path: IOSLocalLLM/Services/CoreAIConversationPlanner.swift
       - path: IOSLocalLLM/Services/CoreAILanguageModelService.swift

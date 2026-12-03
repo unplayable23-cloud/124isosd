@@ -48,9 +48,15 @@ actor MLXTextEmbedder {
 
     /// Embeds `texts` with the MLX embedding model staged at `directory`.
     ///
+    /// - Parameter useGPU: pass false when the app is not foregrounded. iOS
+    ///   suspends GPU access for background apps, and a Metal command buffer
+    ///   submitted across that boundary lands in `Error` status — the SIGABRT
+    ///   path `MLXGenerationGate` exists to prevent. Running the forward pass
+    ///   on MLX's CPU device keeps the server answering while minimized
+    ///   without ever submitting Metal work.
     /// - Returns: one L2-normalized vector per input, in input order, or nil
     ///   when `directory` is not an embedding model this build can load.
-    func embed(_ texts: [String], directory: URL) async -> [[Float]]? {
+    func embed(_ texts: [String], directory: URL, useGPU: Bool) async -> [[Float]]? {
         guard !texts.isEmpty else { return [] }
         guard !rejectedDirectories.contains(directory) else { return nil }
 
@@ -60,7 +66,8 @@ actor MLXTextEmbedder {
         vectors.reserveCapacity(texts.count)
         for chunk in stride(from: 0, to: texts.count, by: Self.chunkSize) {
             let slice = Array(texts[chunk ..< min(chunk + Self.chunkSize, texts.count)])
-            guard let embedded = await Self.embedChunk(slice, in: container) else { return nil }
+            guard let embedded = await Self.embedChunk(slice, in: container, useGPU: useGPU)
+            else { return nil }
             vectors.append(contentsOf: embedded)
         }
         dimension = vectors.first?.count
@@ -92,27 +99,32 @@ actor MLXTextEmbedder {
     /// One padded forward pass. Mirrors the MLXEmbedders 3.31.4 README.
     private static func embedChunk(
         _ texts: [String],
-        in container: EmbedderModelContainer
+        in container: EmbedderModelContainer,
+        useGPU: Bool
     ) async -> [[Float]]? {
         await container.perform { context in
-            let ids = texts.map { context.tokenizer.encode(text: $0, addSpecialTokens: true) }
-            let pad = context.tokenizer.eosTokenId ?? 0
-            // Floor of 16 matches the README: some ported encoders assume a
-            // minimum sequence length.
-            let width = ids.reduce(into: 16) { $0 = max($0, $1.count) }
-            let padded = stacked(
-                ids.map {
-                    MLXArray($0 + Array(repeating: pad, count: width - $0.count))
-                })
-            let output = context.model(
-                padded,
-                positionIds: nil,
-                tokenTypeIds: MLXArray.zeros(like: padded),
-                attentionMask: padded .!= pad
-            )
-            let pooled = context.pooling(output, normalize: true, applyLayerNorm: true)
-            pooled.eval()
-            return pooled.map { $0.asArray(Float.self) }
+            Device.withDefaultDevice(Device(useGPU ? .gpu : .cpu)) {
+                let ids = texts.map {
+                    context.tokenizer.encode(text: $0, addSpecialTokens: true)
+                }
+                let pad = context.tokenizer.eosTokenId ?? 0
+                // Floor of 16 matches the README: some ported encoders assume a
+                // minimum sequence length.
+                let width = ids.reduce(into: 16) { $0 = max($0, $1.count) }
+                let padded = stacked(
+                    ids.map {
+                        MLXArray($0 + Array(repeating: pad, count: width - $0.count))
+                    })
+                let output = context.model(
+                    padded,
+                    positionIds: nil,
+                    tokenTypeIds: MLXArray.zeros(like: padded),
+                    attentionMask: padded .!= pad
+                )
+                let pooled = context.pooling(output, normalize: true, applyLayerNorm: true)
+                pooled.eval()
+                return pooled.map { $0.asArray(Float.self) }
+            }
         }
     }
 }
